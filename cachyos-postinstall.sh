@@ -26,17 +26,29 @@ SSH_TAILSCALE_ONLY=false  # true = only allow SSH on tailscale0 interface
 
 DRY_RUN=false
 RUN_ALL=false
+VERIFY_ONLY=false
 FAILED_PACMAN=()
 FAILED_AUR=()
+
+# Automatic VM detection
+VM_TYPE="none"
+IS_VM=false
+if command -v systemd-detect-virt &>/dev/null; then
+  VM_TYPE=$(systemd-detect-virt 2>/dev/null || true)
+  [[ -z "$VM_TYPE" ]] && VM_TYPE="none"
+  [[ "$VM_TYPE" != "none" ]] && IS_VM=true
+fi
 
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=true ;;
     --all)     RUN_ALL=true ;;
+    --verify)  VERIFY_ONLY=true ;;
     -h|--help)
-      echo "Usage: $0 [--dry-run] [--all]"
+      echo "Usage: $0 [--dry-run] [--all] [--verify]"
       echo "  --dry-run  Print commands without executing them"
       echo "  --all      Run all standard modules non-interactively"
+      echo "  --verify   Run only the post-install system health & status verifier"
       exit 0
       ;;
     *) echo "Unknown option: $arg"; exit 1 ;;
@@ -128,32 +140,47 @@ read_pkg_file() {
   sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d' "$file"
 }
 
-if [[ "$DRY_RUN" == false ]]; then
+if [[ "$DRY_RUN" == false && "$VERIFY_ONLY" == false ]]; then
   sudo -v
   while true; do sudo -n true; sleep 60; kill -0 "$$" || exit; done 2>/dev/null &
 fi
 
 if ! command -v gum &>/dev/null; then
-  echo "Csomagadatbázis frissítése és a 'gum' telepítése..."
-  run_cmd sudo pacman -Sy --needed --noconfirm gum
+  if [[ "$VERIFY_ONLY" == false ]]; then
+    echo "Csomagadatbázis frissítése és a 'gum' telepítése..."
+    run_cmd sudo pacman -Sy --needed --noconfirm gum
+  fi
 fi
 
 banner() {
   clear || true
   local mode="Interactive"
   [[ "$RUN_ALL" == true ]] && mode="Unattended (--all)"
+  [[ "$VERIFY_ONLY" == true ]] && mode="Verify Only (--verify)"
   [[ "$DRY_RUN" == true ]] && mode="$mode | DRY-RUN"
 
-  gum style \
-    --foreground 212 --border-foreground 212 --border double \
-    --align center --width 68 --margin "1 2" --padding "1 2" -- \
-    "CachyOS Post-Install Engineer" \
-    "Mode: $mode | Log: $LOG_FILE"
+  local env_str="Fizikai gép (Bare Metal)"
+  [[ "$IS_VM" == true ]] && env_str="Virtuális gép ($VM_TYPE)"
+
+  if command -v gum &>/dev/null; then
+    gum style \
+      --foreground 212 --border-foreground 212 --border double \
+      --align center --width 70 --margin "1 2" --padding "1 2" -- \
+      "CachyOS Post-Install Engineer" \
+      "Mód: $mode | Környezet: $env_str" \
+      "Napló: $LOG_FILE"
+  else
+    echo "=== CachyOS Post-Install Engineer ($mode | $env_str) ==="
+  fi
 }
 
 section_header() {
   echo ""
-  gum style --foreground 212 --bold -- "=== $1 ==="
+  if command -v gum &>/dev/null; then
+    gum style --foreground 212 --bold -- "=== $1 ==="
+  else
+    echo "=== $1 ==="
+  fi
 }
 
 # ==============================================================================
@@ -205,6 +232,11 @@ mod_install_yay() {
 
 mod_pacman_pkgs() {
   section_header "03. Official csomagok telepítése (packages.txt)"
+  if [[ ! -f "$PACMAN_LIST" ]]; then
+    gum style --foreground 214 -- "Nem található a $PACMAN_LIST fájl — official csomagok kihagyva."
+    return 0
+  fi
+
   mapfile -t all_pkgs < <(read_pkg_file "$PACMAN_LIST")
   [[ ${#all_pkgs[@]} -eq 0 ]] && return
 
@@ -241,6 +273,11 @@ mod_pacman_pkgs() {
 mod_aur_pkgs() {
   section_header "04. yay és AUR csomagok telepítése (aur.txt)"
   mod_install_yay
+  if [[ ! -f "$AUR_LIST" ]]; then
+    gum style --foreground 214 -- "Nem található az $AUR_LIST fájl — AUR csomagok kihagyva."
+    return 0
+  fi
+
   mapfile -t all_pkgs < <(read_pkg_file "$AUR_LIST")
   [[ ${#all_pkgs[@]} -eq 0 ]] && return
 
@@ -299,6 +336,11 @@ mod_ufw() {
   # Tailscale
   run_cmd sudo ufw allow 41641/udp comment "Tailscale WireGuard"
   run_cmd sudo ufw allow in on tailscale0 comment "Tailscale interface"
+
+  # Preserve mDNS if avahi-daemon is already installed/enabled
+  if systemctl is-enabled --quiet avahi-daemon.service 2>/dev/null; then
+    run_cmd sudo ufw allow 5353/udp comment "mDNS (Avahi)"
+  fi
 
   run_cmd sudo ufw --force enable
   run_cmd sudo systemctl enable --now ufw.service
@@ -359,24 +401,20 @@ enable_locale_in_gen() {
   local alt="${loc/.UTF-8/}"
   local file="/etc/locale.gen"
 
-  # Already active (uncommented) as either "loc UTF-8" or "alt UTF-8"
   if grep -Eq "^[[:space:]]*(${loc}|${alt})[[:space:]]+UTF-8" "$file" 2>/dev/null; then
     return 0
   fi
 
-  # Uncomment existing commented line matching "loc UTF-8"
   if grep -Eq "^#[[:space:]]*${loc}[[:space:]]+UTF-8" "$file" 2>/dev/null; then
     run_cmd sudo sed -i -E "s|^#[[:space:]]*(${loc}[[:space:]]+UTF-8)|\1|" "$file"
     return 0
   fi
 
-  # Uncomment existing commented line matching "alt UTF-8" (e.g. #sr_RS UTF-8)
   if [[ "$alt" != "$loc" ]] && grep -Eq "^#[[:space:]]*${alt}[[:space:]]+UTF-8" "$file" 2>/dev/null; then
     run_cmd sudo sed -i -E "s|^#[[:space:]]*(${alt}[[:space:]]+UTF-8)|\1|" "$file"
     return 0
   fi
 
-  # Otherwise append cleanly
   if [[ "$DRY_RUN" == true ]]; then
     echo "[DRY-RUN] Append '${loc} UTF-8' to $file"
   else
@@ -443,14 +481,190 @@ mod_locales() {
   fi
 }
 
-mod_hardware_gaming() {
-  section_header "09. Hardveres videógyorsítás és Gaming csomagok"
+mod_vm_tools() {
+  section_header "09. Virtuális gép (VM) felismerés és Guest Tools"
 
-  if lspci | grep -qi "Intel.*Graphics"; then
-    run_cmd sudo pacman -S --needed --noconfirm intel-media-driver libva-utils || true
+  if [[ "$IS_VM" == false ]]; then
+    gum style --foreground 82 -- "Fizikai gép (Bare Metal) észlelve — VM guest tools nem szükséges."
+    return 0
   fi
-  if lspci | grep -qi "AMD/ATI"; then
-    run_cmd sudo pacman -S --needed --noconfirm libva-mesa-driver mesa-vdpau libva-utils || true
+
+  gum style --foreground 86 -- "Virtuális gép észlelve: $VM_TYPE"
+  case "$VM_TYPE" in
+    kvm|qemu)
+      gum style --foreground 39 -- "-> QEMU/KVM Guest Agent és SPICE vágólap/kijelző szinkron telepítése..."
+      run_cmd sudo pacman -S --needed --noconfirm qemu-guest-agent spice-vdagent
+      run_cmd sudo systemctl enable --now qemu-guest-agent.service
+      run_cmd sudo systemctl enable --now spice-vdagentd.service || true
+      gum style --foreground 82 -- "QEMU/KVM guest szolgáltatások aktiválva."
+      ;;
+    oracle)
+      gum style --foreground 39 -- "-> VirtualBox Guest Additions telepítése..."
+      run_cmd sudo pacman -S --needed --noconfirm virtualbox-guest-utils
+      run_cmd sudo systemctl enable --now vboxservice.service
+      gum style --foreground 82 -- "VirtualBox guest szolgáltatások aktiválva."
+      ;;
+    vmware)
+      gum style --foreground 39 -- "-> VMware Open-VM-Tools telepítése..."
+      run_cmd sudo pacman -S --needed --noconfirm open-vm-tools xf86-video-vmware
+      run_cmd sudo systemctl enable --now vmtoolsd.service
+      gum style --foreground 82 -- "VMware guest szolgáltatások aktiválva."
+      ;;
+    *)
+      gum style --foreground 214 -- "Ismeretlen vagy konténeres virtualizáció ($VM_TYPE) — automatikus guest tools kihagyva."
+      ;;
+  esac
+}
+
+mod_printing_mdns() {
+  section_header "10. Hálózati nyomtatók és .local névfeloldás (CUPS + mDNS)"
+
+  gum style --foreground 86 -- "CUPS, Avahi és nss-mdns telepítése..."
+  run_cmd sudo pacman -S --needed --noconfirm cups cups-pdf avahi nss-mdns system-config-printer
+
+  # Configure /etc/nsswitch.conf for .local mDNS resolution
+  local nss="/etc/nsswitch.conf"
+  if grep -q "mdns_minimal" "$nss" 2>/dev/null; then
+    gum style --foreground 82 -- "A .local mDNS feloldás már be van állítva ($nss)."
+  else
+    gum style --foreground 86 -- "mDNS (.local) névfeloldás hozzáadása: $nss"
+    if [[ "$DRY_RUN" == true ]]; then
+      echo "[DRY-RUN] Backup $nss and add mdns_minimal [NOTFOUND=return] to hosts: line"
+    else
+      sudo cp -p "$nss" "${nss}.bak.$(date +%Y%m%d_%H%M%S)"
+      if grep -qE '^hosts:.*resolve' "$nss"; then
+        sudo sed -i -E 's/^(hosts:.*)(resolve)/\1mdns_minimal [NOTFOUND=return] \2/' "$nss"
+      elif grep -qE '^hosts:.*dns' "$nss"; then
+        sudo sed -i -E 's/^(hosts:.*)(dns)/\1mdns_minimal [NOTFOUND=return] \2/' "$nss"
+      else
+        sudo sed -i -E 's/^(hosts:.*)$/\1 mdns_minimal [NOTFOUND=return]/' "$nss"
+      fi
+    fi
+  fi
+
+  run_cmd sudo systemctl enable --now avahi-daemon.service
+  run_cmd sudo systemctl enable --now cups.service
+  run_cmd sudo usermod -aG lp,sys "$USER" || true
+
+  if command -v ufw &>/dev/null; then
+    gum style --foreground 86 -- "UFW 5353/udp (mDNS) port megnyitása..."
+    run_cmd sudo ufw allow 5353/udp comment "mDNS (Avahi)"
+  fi
+
+  gum style --foreground 82 -- "CUPS (http://localhost:631) és .local mDNS feloldás aktív."
+}
+
+mod_kde_tweaks() {
+  section_header "11. KDE Plasma finomhangolás (NumLock be / KWallet ki)"
+
+  local kde_opts=(
+    "NumLock bekapcsolása induláskor (Plasma + SDDM)"
+    "KWallet szolgáltatás kikapcsolása (kwalletrc)"
+  )
+  local selected_opts=("${kde_opts[@]}")
+
+  if [[ "$RUN_ALL" == false ]]; then
+    local pre_csv raw_choice
+    pre_csv=$(join_by_comma "${kde_opts[@]}")
+    raw_choice=$(gum_checklist \
+      "KDE Plasma beállítások (Space vagy x: pipa ki/be | Enter: alkalmazás):" \
+      8 "$pre_csv" "${kde_opts[@]}")
+    if [[ -z "$raw_choice" ]]; then
+      gum style --foreground 214 -- "Nincs kiválasztott KDE beállítás."
+      return 0
+    fi
+    mapfile -t selected_opts <<< "$raw_choice"
+  fi
+
+  local kwrite=""
+  if command -v kwriteconfig6 &>/dev/null; then
+    kwrite="kwriteconfig6"
+  elif command -v kwriteconfig5 &>/dev/null; then
+    kwrite="kwriteconfig5"
+  fi
+
+  local opt
+  for opt in "${selected_opts[@]}"; do
+    case "$opt" in
+      NumLock*)
+        gum style --foreground 86 -- "NumLock bekapcsolása Plasma 6-ban és SDDM-ben..."
+        if [[ -n "$kwrite" ]]; then
+          run_cmd "$kwrite" --file "$HOME/.config/kcminputrc" --group Keyboard --key NumLock 0
+        else
+          if [[ "$DRY_RUN" == true ]]; then
+            echo "[DRY-RUN] Set [Keyboard] NumLock=0 in $HOME/.config/kcminputrc"
+          else
+            mkdir -p "$HOME/.config"
+            python3 -c '
+import configparser, os
+p = os.path.expanduser("~/.config/kcminputrc")
+c = configparser.ConfigParser(interpolation=None)
+c.optionxform = str
+c.read(p)
+if "Keyboard" not in c: c["Keyboard"] = {}
+c["Keyboard"]["NumLock"] = "0"
+with open(p, "w") as f: c.write(f, space_around_delimiters=False)
+'
+          fi
+        fi
+
+        # Also enable NumLock on SDDM login screen if SDDM is installed
+        if command -v sddm &>/dev/null || [[ -d /etc/sddm.conf.d ]]; then
+          run_cmd sudo mkdir -p /etc/sddm.conf.d
+          if [[ "$DRY_RUN" == true ]]; then
+            echo "[DRY-RUN] Write [General] Numlock=on to /etc/sddm.conf.d/10-numlock.conf"
+          else
+            printf '[General]\nNumlock=on\n' | sudo tee /etc/sddm.conf.d/10-numlock.conf >/dev/null
+          fi
+        fi
+        gum style --foreground 82 -- "NumLock induláskori bekapcsolása beállítva."
+        ;;
+
+      KWallet*)
+        gum style --foreground 86 -- "KWallet alrendszer kikapcsolása (~/.config/kwalletrc)..."
+        if [[ -n "$kwrite" ]]; then
+          run_cmd "$kwrite" --file "$HOME/.config/kwalletrc" --group Wallet --key Enabled false
+          run_cmd "$kwrite" --file "$HOME/.config/kwalletrc" --group Wallet --key "First Use" false
+        else
+          if [[ "$DRY_RUN" == true ]]; then
+            echo "[DRY-RUN] Set [Wallet] Enabled=false in $HOME/.config/kwalletrc"
+          else
+            mkdir -p "$HOME/.config"
+            python3 -c '
+import configparser, os
+p = os.path.expanduser("~/.config/kwalletrc")
+c = configparser.ConfigParser(interpolation=None)
+c.optionxform = str
+c.read(p)
+if "Wallet" not in c: c["Wallet"] = {}
+c["Wallet"]["Enabled"] = "false"
+c["Wallet"]["First Use"] = "false"
+with open(p, "w") as f: c.write(f, space_around_delimiters=False)
+'
+          fi
+        fi
+        if [[ "$DRY_RUN" == false ]]; then
+          pkill -x kwalletd6 2>/dev/null || true
+          pkill -x kwalletd5 2>/dev/null || true
+        fi
+        gum style --foreground 82 -- "KWallet kikapcsolva (kijelentkezés/újraindítás után végleg nem indul el)."
+        ;;
+    esac
+  done
+}
+
+mod_hardware_gaming() {
+  section_header "12. Hardveres videógyorsítás és Gaming csomagok"
+
+  if [[ "$IS_VM" == true ]]; then
+    gum style --foreground 214 -- "Virtuális gép ($VM_TYPE) észlelve — fizikai GPU VA-API illesztők kihagyva."
+  else
+    if lspci | grep -qi "Intel.*Graphics"; then
+      run_cmd sudo pacman -S --needed --noconfirm intel-media-driver libva-utils || true
+    fi
+    if lspci | grep -qi "AMD/ATI"; then
+      run_cmd sudo pacman -S --needed --noconfirm libva-mesa-driver mesa-vdpau libva-utils || true
+    fi
   fi
 
   if ask_confirm "Telepíted a cachyos-gaming-meta csomagot (Steam, Wine, Proton, Gamemode)?" false; then
@@ -459,7 +673,12 @@ mod_hardware_gaming() {
 }
 
 mod_firmware() {
-  section_header "10. Firmware frissítések (fwupd)"
+  section_header "13. Firmware frissítések (fwupd)"
+  if [[ "$IS_VM" == true ]]; then
+    gum style --foreground 214 -- "Virtuális gép ($VM_TYPE) észlelve — fwupd firmware frissítés automatikusan kihagyva."
+    return 0
+  fi
+
   run_cmd sudo pacman -S --needed --noconfirm fwupd
   run_cmd sudo fwupdmgr refresh --force || true
   run_cmd sudo fwupdmgr get-updates || true
@@ -469,7 +688,7 @@ mod_firmware() {
 }
 
 mod_nas_automount() {
-  section_header "11. NAS Automount Generátor (SMB/NFS)"
+  section_header "14. NAS Automount Generátor (SMB/NFS)"
   if [[ "$RUN_ALL" == true ]]; then
     gum style --foreground 214 -- "Interaktív NAS automount kihagyva --all módban."
     return
@@ -617,7 +836,7 @@ import_zshrc_file() {
 }
 
 mod_dotfiles_kde() {
-  section_header "12. Dotfiles, .zshrc & KDE Plasma Profil (.knsv)"
+  section_header "15. Dotfiles, .zshrc & KDE Plasma Profil (.knsv)"
   local repo="$DOTFILES_REPO"
 
   if [[ -z "$repo" && "$RUN_ALL" == false ]]; then
@@ -745,13 +964,13 @@ mod_dotfiles_kde() {
 }
 
 mod_flatpak() {
-  section_header "13. Flatpak + Flathub beállítása"
+  section_header "16. Flatpak + Flathub beállítása"
   run_cmd sudo pacman -S --needed --noconfirm flatpak
   run_cmd flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 }
 
 mod_tweaks() {
-  section_header "14. Pacman és Shell finomhangolás"
+  section_header "17. Pacman és Shell finomhangolás"
   run_cmd sudo sed -i 's/^#Color/Color/' /etc/pacman.conf
   run_cmd sudo sed -i 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
   if ! grep -q "ILoveCandy" /etc/pacman.conf; then
@@ -766,7 +985,7 @@ mod_tweaks() {
 }
 
 mod_cleanup() {
-  section_header "15. Árva csomagok törlése"
+  section_header "18. Árva csomagok törlése"
   local orphans
   orphans=$(pacman -Qtdq || true)
   if [[ -n "$orphans" ]]; then
@@ -777,6 +996,155 @@ mod_cleanup() {
     fi
   else
     gum style --foreground 82 -- "Nincs árva csomag."
+  fi
+}
+
+# ==============================================================================
+# POST-INSTALL VERIFIER (--verify / Module 19)
+# ==============================================================================
+verify_line() {
+  local status="$1"
+  local label="$2"
+  local detail="$3"
+  local color="82"
+  case "$status" in
+    OK)   color="82"  ;;
+    WARN) color="214" ;;
+    FAIL) color="196" ;;
+    INFO) color="39"  ;;
+  esac
+
+  if command -v gum &>/dev/null; then
+    local badge
+    badge=$(gum style --foreground "$color" --bold -- "$(printf '[%-4s]' "$status")")
+    printf '%s %-26s %s\n' "$badge" "$label" "$detail"
+  else
+    printf '[%-4s] %-26s %s\n' "$status" "$label" "$detail"
+  fi
+}
+
+check_unit() {
+  local unit="$1"
+  local label="$2"
+  local required="${3:-true}"
+  if systemctl is-active --quiet "$unit" 2>/dev/null; then
+    verify_line "OK" "$label" "$unit aktív"
+  elif systemctl list-unit-files "$unit" 2>/dev/null | grep -q "$unit"; then
+    if [[ "$required" == true ]]; then
+      verify_line "FAIL" "$label" "$unit telepítve van, de NEM fut"
+    else
+      verify_line "WARN" "$label" "$unit telepítve van, de inaktív"
+    fi
+  else
+    verify_line "INFO" "$label" "nincs telepítve"
+  fi
+}
+
+mod_verify() {
+  section_header "19. Post-Install állapotellenőrző"
+
+  # 1. Environment / VM
+  if [[ "$IS_VM" == true ]]; then
+    verify_line "INFO" "Környezet" "Virtuális gép ($VM_TYPE)"
+    case "$VM_TYPE" in
+      kvm|qemu) check_unit "qemu-guest-agent.service" "QEMU Guest Agent" true ;;
+      oracle)   check_unit "vboxservice.service" "VirtualBox Guest" true ;;
+      vmware)   check_unit "vmtoolsd.service" "VMware Tools" true ;;
+    esac
+  else
+    verify_line "INFO" "Környezet" "Fizikai gép (Bare Metal)"
+  fi
+
+  # 2. Core services
+  check_unit "ufw.service" "UFW tűzfal" true
+  check_unit "sshd.service" "SSH démon (sshd)" true
+  check_unit "tailscaled.service" "Tailscale démon" true
+  check_unit "fstrim.timer" "SSD TRIM timer" true
+  check_unit "paccache.timer" "Pacman cache timer" true
+  check_unit "docker.service" "Docker démon" false
+  check_unit "cups.service" "CUPS nyomtatás" false
+  check_unit "avahi-daemon.service" "Avahi mDNS (.local)" false
+
+  # 3. Tailscale IP
+  if command -v tailscale &>/dev/null; then
+    local ts_ip
+    ts_ip=$(tailscale ip -4 2>/dev/null | head -n1 || true)
+    if [[ -n "$ts_ip" ]]; then
+      verify_line "OK" "Tailscale IPv4" "$ts_ip"
+    else
+      verify_line "WARN" "Tailscale IPv4" "nincs bejelentkezve (futtasd: sudo tailscale up)"
+    fi
+  fi
+
+  # 4. Docker group membership
+  if command -v docker &>/dev/null; then
+    if id -nG "$USER" | grep -qw docker; then
+      verify_line "OK" "Docker csoport" "$USER tagja (aktív munkamenetben)"
+    elif grep -qE "^docker:.*\b${USER}\b" /etc/group 2>/dev/null; then
+      verify_line "WARN" "Docker csoport" "hozzáadva (/etc/group) — újraindítás/kijelentkezés szükséges"
+    else
+      verify_line "FAIL" "Docker csoport" "$USER nincs a docker csoportban"
+    fi
+  fi
+
+  # 5. mDNS in nsswitch.conf
+  if grep -q "mdns_minimal" /etc/nsswitch.conf 2>/dev/null; then
+    verify_line "OK" ".local feloldás" "mdns_minimal aktív (/etc/nsswitch.conf)"
+  else
+    verify_line "INFO" ".local feloldás" "nincs mdns_minimal bejegyzés (/etc/nsswitch.conf)"
+  fi
+
+  # 6. Locales
+  local avail_loc missing_loc=()
+  avail_loc=$(locale -a 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+  for expected in "en_us.utf8" "hu_hu.utf8" "sr_rs.utf8"; do
+    echo "$avail_loc" | grep -q "$expected" || missing_loc+=("$expected")
+  done
+  if [[ ${#missing_loc[@]} -eq 0 ]]; then
+    verify_line "OK" "Locale-ok" "en_US, hu_HU, sr_RS elérhető (LANG=${LANG:-nincs})"
+  else
+    verify_line "WARN" "Locale-ok" "hiányzó: ${missing_loc[*]}"
+  fi
+
+  # 7. KDE Plasma NumLock & KWallet
+  local nl_val=""
+  if [[ -f "$HOME/.config/kcminputrc" ]]; then
+    nl_val=$(awk -F= '/^\[Keyboard\]/{f=1;next} /^\[/{f=0} f && /^NumLock=/{print $2;exit}' "$HOME/.config/kcminputrc" || true)
+  fi
+  if [[ "$nl_val" == "0" ]]; then
+    verify_line "OK" "KDE NumLock" "bekapcsolva induláskor (kcminputrc: NumLock=0)"
+  else
+    verify_line "WARN" "KDE NumLock" "nincs beállítva induláskori bekapcsolásra (érték: ${nl_val:-nincs})"
+  fi
+
+  local kw_val=""
+  if [[ -f "$HOME/.config/kwalletrc" ]]; then
+    kw_val=$(awk -F= '/^\[Wallet\]/{f=1;next} /^\[/{f=0} f && /^Enabled=/{print $2;exit}' "$HOME/.config/kwalletrc" || true)
+  fi
+  if [[ "$kw_val" == "false" ]]; then
+    verify_line "OK" "KDE KWallet" "kikapcsolva (kwalletrc: Enabled=false)"
+  else
+    verify_line "WARN" "KDE KWallet" "engedélyezve vagy nincs beállítva (érték: ${kw_val:-alapértelmezett})"
+  fi
+
+  # 8. Package tools & Snap-pac
+  local tools_ok=()
+  command -v yay &>/dev/null && tools_ok+=("yay")
+  command -v flatpak &>/dev/null && tools_ok+=("flatpak")
+  pacman -Q snap-pac &>/dev/null && tools_ok+=("snap-pac")
+  if [[ ${#tools_ok[@]} -gt 0 ]]; then
+    verify_line "OK" "Csomagkezelő eszközök" "${tools_ok[*]}"
+  else
+    verify_line "WARN" "Csomagkezelő eszközök" "yay / flatpak / snap-pac nem található"
+  fi
+
+  # 9. Hardware VA-API (bare metal only)
+  if [[ "$IS_VM" == false ]] && command -v vainfo &>/dev/null; then
+    if vainfo &>/dev/null; then
+      verify_line "OK" "GPU VA-API" "hardveres videógyorsítás működik"
+    else
+      verify_line "WARN" "GPU VA-API" "vainfo hiba (ellenőrizd: vainfo)"
+    fi
   fi
 }
 
@@ -793,12 +1161,12 @@ print_summary() {
 
     gum style \
       --foreground 196 --border-foreground 196 --border rounded \
-      --width 68 --margin "1 2" --padding "1 2" -- \
+      --width 70 --margin "1 2" --padding "1 2" -- \
       "$msg"
   else
     gum style \
       --foreground 82 --border-foreground 82 --border rounded \
-      --align center --width 68 --margin "1 2" --padding "1 2" -- \
+      --align center --width 70 --margin "1 2" --padding "1 2" -- \
       "Post-Install sikeresen lefutott!" \
       "Ajánlott egy újraindítás (reboot) a csoportok és szolgáltatások érvényesítéséhez."
   fi
@@ -806,6 +1174,11 @@ print_summary() {
 
 main() {
   banner
+
+  if [[ "$VERIFY_ONLY" == true ]]; then
+    mod_verify
+    exit 0
+  fi
 
   local all_modules=(
     "01. Create Btrfs Snapshot (Snapper)"
@@ -816,13 +1189,17 @@ main() {
     "06. SSH Hardening (99-hardening.conf)"
     "07. Enable Services (sshd / tailscaled / fstrim / paccache / docker)"
     "08. Configure Locales (en_US / hu_HU / sr_RS)"
-    "09. Hardware VA-API & Gaming Meta"
-    "10. Firmware Updates (fwupd)"
-    "11. Setup NAS Automount (SMB/NFS systemd)"
-    "12. Dotfiles / .zshrc & KDE Konsave (.knsv import + aktiválás)"
-    "13. Setup Flatpak + Flathub"
-    "14. System Tweaks (Pacman & Zsh)"
-    "15. Clean Orphaned Packages"
+    "09. VM Auto-Detect & Guest Tools"
+    "10. Network Printing & .local mDNS (CUPS + Avahi)"
+    "11. KDE Plasma Tweaks (NumLock ON / KWallet OFF)"
+    "12. Hardware VA-API & Gaming Meta"
+    "13. Firmware Updates (fwupd)"
+    "14. Setup NAS Automount (SMB/NFS systemd)"
+    "15. Dotfiles / .zshrc & KDE Konsave (.knsv import + aktiválás)"
+    "16. Setup Flatpak + Flathub"
+    "17. System Tweaks (Pacman & Zsh)"
+    "18. Clean Orphaned Packages"
+    "19. Post-Install Status Verifier"
   )
 
   local default_modules=(
@@ -834,7 +1211,15 @@ main() {
     "06. SSH Hardening (99-hardening.conf)"
     "07. Enable Services (sshd / tailscaled / fstrim / paccache / docker)"
     "08. Configure Locales (en_US / hu_HU / sr_RS)"
+    "10. Network Printing & .local mDNS (CUPS + Avahi)"
+    "11. KDE Plasma Tweaks (NumLock ON / KWallet OFF)"
+    "19. Post-Install Status Verifier"
   )
+
+  # Pre-select VM guest tools automatically when running inside a VM
+  if [[ "$IS_VM" == true ]]; then
+    default_modules+=("09. VM Auto-Detect & Guest Tools")
+  fi
 
   local selected_modules=()
   if [[ "$RUN_ALL" == true ]]; then
@@ -844,7 +1229,7 @@ main() {
     pre_csv=$(join_by_comma "${default_modules[@]}")
     choices=$(gum_checklist \
       "Mozgás: ↑/↓ | Kijelölés: Space vagy x | Indítás: Enter" \
-      18 "$pre_csv" "${all_modules[@]}")
+      22 "$pre_csv" "${all_modules[@]}")
 
     if [[ -z "$choices" ]]; then
       gum style --foreground 214 -- "Nincs kiválasztott modul (használd a Space vagy x billentyűt az Enter előtt). Kilépés."
@@ -864,13 +1249,17 @@ main() {
       06.*) mod_ssh_hardening ;;
       07.*) mod_services ;;
       08.*) mod_locales ;;
-      09.*) mod_hardware_gaming ;;
-      10.*) mod_firmware ;;
-      11.*) mod_nas_automount ;;
-      12.*) mod_dotfiles_kde ;;
-      13.*) mod_flatpak ;;
-      14.*) mod_tweaks ;;
-      15.*) mod_cleanup ;;
+      09.*) mod_vm_tools ;;
+      10.*) mod_printing_mdns ;;
+      11.*) mod_kde_tweaks ;;
+      12.*) mod_hardware_gaming ;;
+      13.*) mod_firmware ;;
+      14.*) mod_nas_automount ;;
+      15.*) mod_dotfiles_kde ;;
+      16.*) mod_flatpak ;;
+      17.*) mod_tweaks ;;
+      18.*) mod_cleanup ;;
+      19.*) mod_verify ;;
     esac
   done
 
