@@ -19,6 +19,8 @@ tmux
 zsh
 krdc
 krdp
+syncthing
+
 
 # Btrfs & System Maintenance
 snap-pac
