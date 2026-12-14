@@ -6,6 +6,7 @@ kdeconnect
 curl
 wget
 git
+github-cli
 base-devel
 rsync
 fastfetch
