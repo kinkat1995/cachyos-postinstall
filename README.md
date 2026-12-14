@@ -1,6 +1,6 @@
 # CachyOS Post-Install Engineer
 
-Moduláris, interaktív (`gum`) CachyOS telepítés utáni rendszerbeállító és csomagtelepítő script külső csomaglistákkal, UFW tűzfallal (SSH, Tailscale, KDE Connect), SSH hardeninggel és Snapper támogatással.
+Moduláris, interaktív (`gum`) CachyOS telepítés utáni rendszerbeállító és csomagtelepítő script külső csomaglistákkal, UFW tűzfallal (SSH, Tailscale, KDE Connect), SSH hardeninggel, Snapper támogatással és automatikus KDE Konsave (`.knsv`) profil-importálással és -aktiválással.
 
 ## Gyors indítás friss CachyOS telepítésen
 
@@ -11,6 +11,10 @@ cd cachyos-postinstall
 chmod +x cachyos-postinstall.sh
 ./cachyos-postinstall.sh
 ```
+
+## KDE Plasma profil (`.knsv`) automatikus kezelése
+
+Ha a mentett `cachyos-kde.knsv` fájlt bemásolod ebbe a mappába (vagy a `~/Downloads` / `~/` könyvtárba), a **11. modul** automatikusan felismeri, importálja (`konsave -i`) és aktiválja (`konsave -a`).
 
 ## Használható kapcsolók
 

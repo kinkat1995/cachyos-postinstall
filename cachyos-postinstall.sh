@@ -11,7 +11,7 @@ LOG_FILE="$HOME/cachyos-postinstall.log"
 
 # Optional defaults for unattended (--all) mode
 DOTFILES_REPO=""          # e.g. "https://github.com/username/dotfiles.git"
-KONSAVE_PROFILE=""        # e.g. "$SCRIPT_DIR/kde-profile.knsv"
+KONSAVE_PROFILE=""        # e.g. "$SCRIPT_DIR/cachyos-kde.knsv" (leave empty for auto-detect)
 SSH_TAILSCALE_ONLY=false  # true = only allow SSH on tailscale0 interface
 
 DRY_RUN=false
@@ -429,8 +429,38 @@ WantedBy=multi-user.target"
   fi
 }
 
+get_knsv_profile_name() {
+  local knsv_file="$1"
+  local pname=""
+  if command -v python3 &>/dev/null; then
+    pname=$(python3 -c '
+import sys, zipfile
+try:
+    with zipfile.ZipFile(sys.argv[1]) as z:
+        roots = [n.split("/")[0] for n in z.namelist() if "/" in n and n.split("/")[0]]
+        print(roots[0] if roots else "")
+except Exception:
+    pass
+' "$knsv_file" 2>/dev/null || true)
+  fi
+  if [[ -z "$pname" ]]; then
+    pname="$(basename "${knsv_file%.knsv}")"
+  fi
+  printf '%s' "$pname"
+}
+
+find_knsv_files() {
+  local dir f
+  for dir in "$SCRIPT_DIR" "$HOME" "$HOME/Downloads"; do
+    [[ -d "$dir" ]] || continue
+    for f in "$dir"/*.knsv; do
+      [[ -f "$f" ]] && printf '%s\n' "$f"
+    done
+  done | awk '!seen[$0]++'
+}
+
 mod_dotfiles_kde() {
-  section_header "11. Dotfiles & KDE Plasma Profil"
+  section_header "11. Dotfiles & KDE Plasma Profil (.knsv import + aktiválás)"
   local repo="$DOTFILES_REPO"
 
   if [[ -z "$repo" && "$RUN_ALL" == false ]]; then
@@ -450,14 +480,71 @@ mod_dotfiles_kde() {
     fi
   fi
 
+  # --- Konsave .knsv import & activation ---
   local knsv="$KONSAVE_PROFILE"
-  if [[ -z "$knsv" && "$RUN_ALL" == false ]]; then
-    knsv=$(gum input --placeholder "Konsave .knsv fájl útvonala (hagyd üresen a kihagyáshoz)" </dev/tty) || true
+  knsv="${knsv/#\~/$HOME}"
+
+  if [[ -z "$knsv" ]]; then
+    mapfile -t found_knsv < <(find_knsv_files)
+    if [[ "$RUN_ALL" == true ]]; then
+      # In unattended mode, auto-pick a .knsv file located inside SCRIPT_DIR if present
+      local f
+      for f in "${found_knsv[@]}"; do
+        if [[ "$(dirname "$f")" == "$SCRIPT_DIR" ]]; then
+          knsv="$f"
+          break
+        fi
+      done
+    else
+      if [[ ${#found_knsv[@]} -gt 0 ]]; then
+        local menu_items=("${found_knsv[@]}" "Egyedi .knsv útvonal megadása..." "Kihagyás")
+        local kchoice
+        kchoice=$(gum choose --header="Talált Konsave profilfájlok (.knsv):" -- "${menu_items[@]}" </dev/tty) || true
+        if [[ "$kchoice" == "Egyedi .knsv útvonal megadása..." ]]; then
+          knsv=$(gum input --placeholder "Konsave .knsv fájl útvonala (pl. ~/cachyos-kde.knsv)" </dev/tty) || true
+        elif [[ "$kchoice" != "Kihagyás" && -n "$kchoice" ]]; then
+          knsv="$kchoice"
+        fi
+      else
+        knsv=$(gum input --placeholder "Konsave .knsv fájl útvonala (hagyd üresen a kihagyáshoz)" </dev/tty) || true
+      fi
+    fi
   fi
 
-  if [[ -n "$knsv" && -f "$knsv" ]] && command -v konsave &>/dev/null; then
-    run_cmd konsave -i "$knsv"
-    gum style --foreground 82 -- "Konsave profil importálva. Aktiválás: konsave -a <profil_neve>"
+  knsv="${knsv/#\~/$HOME}"
+  [[ -z "$knsv" ]] && return 0
+
+  if [[ ! -f "$knsv" ]]; then
+    gum style --foreground 196 -- "A megadott .knsv fájl nem található: $knsv"
+    return 0
+  fi
+
+  if ! command -v konsave &>/dev/null; then
+    gum style --foreground 86 -- "Konsave telepítése az AUR-ból..."
+    mod_install_yay
+    run_cmd yay -S --needed --noconfirm --answerdiff None --answerclean None --answeredit None konsave
+  fi
+
+  local profile_name
+  profile_name=$(get_knsv_profile_name "$knsv")
+  gum style --foreground 86 -- "Konsave profil importálása: '$profile_name' ($knsv)..."
+
+  # Remove existing profile with the same name so import never fails due to collision
+  if [[ "$DRY_RUN" == false ]] && [[ -d "$HOME/.config/konsave/profiles/$profile_name" ]]; then
+    konsave -r "$profile_name" >/dev/null 2>&1 || rm -rf "$HOME/.config/konsave/profiles/$profile_name"
+  fi
+
+  run_cmd konsave -i "$knsv"
+  gum style --foreground 86 -- "Konsave profil aktiválása: '$profile_name'..."
+  run_cmd konsave -a "$profile_name"
+  gum style --foreground 82 -- "A '$profile_name' KDE Plasma profil importálva és aktiválva!"
+
+  if [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && systemctl --user is-active --quiet plasma-plasmashell.service 2>/dev/null; then
+    if ask_confirm "Újraindítsuk most a Plasma felületet (plasmashell), hogy azonnal betöltődjenek a panelek?" true; then
+      run_cmd systemctl --user restart plasma-plasmashell.service
+    else
+      gum style --foreground 214 -- "Jelentkezz ki és lépj vissza a teljes KDE profil érvényesítéséhez."
+    fi
   fi
 }
 
@@ -535,7 +622,7 @@ main() {
     "08. Hardware VA-API & Gaming Meta"
     "09. Firmware Updates (fwupd)"
     "10. Setup NAS Automount (SMB/NFS systemd)"
-    "11. Dotfiles (chezmoi/stow) & KDE Konsave"
+    "11. Dotfiles (chezmoi/stow) & KDE Konsave (.knsv import + aktiválás)"
     "12. Setup Flatpak + Flathub"
     "13. System Tweaks (Pacman & Zsh)"
     "14. Clean Orphaned Packages"
