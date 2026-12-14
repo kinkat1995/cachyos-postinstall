@@ -16,6 +16,7 @@ fzf
 zoxide
 tmux
 zsh
+krdc
 
 # Btrfs & System Maintenance
 snap-pac
