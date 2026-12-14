@@ -1,0 +1,6 @@
+google-chrome
+visual-studio-code-bin
+orca-slicer-bin
+btrfs-assistant
+konsave
+artcraft-launcher-bin

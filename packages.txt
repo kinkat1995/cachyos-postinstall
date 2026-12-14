@@ -1,0 +1,33 @@
+# Core & Networking
+ufw
+openssh
+tailscale
+kdeconnect
+curl
+wget
+git
+base-devel
+rsync
+fastfetch
+btop
+ripgrep
+fd
+fzf
+zoxide
+tmux
+zsh
+
+# Btrfs & System Maintenance
+snap-pac
+pacman-contrib
+fwupd
+
+# Apps & Containers
+vlc
+qbittorrent
+freecad
+docker
+docker-compose
+flatpak
+stow
+chezmoi
